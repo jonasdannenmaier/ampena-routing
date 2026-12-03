@@ -1,0 +1,104 @@
+# Valhalla-Kacheln DE+AT+NL monatlich bauen und als Release ablegen (öffentliches Projekt: 4 Kerne / 16 GB gratis).
+# Gemessen 03.12.2026 im Codespace (4 Kerne/15 GB): Bau 37,7 Min., Spitze 8,4 GB, Kacheln 6,7 GB.
+# Der VPS holt das neueste Release mit valhalla_holen.sh (Timer) und prüft die sha256.
+name: Kacheln
+
+on:
+  schedule:
+    - cron: '17 1 2 * *'   # am 2. jedes Monats, 01:17 UTC (Geofabrik-Auszüge vom Vortag)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kacheln
+  cancel-in-progress: false
+
+jobs:
+  bauen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      BILD: ghcr.io/valhalla/valhalla-scripted:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Platz schaffen (vorinstallierte Werkzeuge, die der Bau nicht braucht)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af >/dev/null || true
+          df -h /
+      - name: OSM-Auszüge laden (Geofabrik, ODbL)
+        run: |
+          mkdir -p v
+          for land in germany austria netherlands; do
+            curl -fsSL --retry 3 -o v/$land-latest.osm.pbf https://download.geofabrik.de/europe/$land-latest.osm.pbf
+          done
+          ls -la v
+      - name: Kacheln bauen
+        run: |
+          docker pull "$BILD"
+          echo "BILD_DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$BILD")" >> "$GITHUB_ENV"
+          docker run --rm -v "$PWD/v:/custom_files" -e serve_tiles=False -e build_admins=True -e build_time_zones=True "$BILD"
+          test -s v/valhalla_tiles.tar
+          free -g; df -h /
+      - name: Paket schnüren (Teile < 2 GB) und prüfen
+        run: |
+          mkdir -p paket
+          tar -C v -cf - valhalla_tiles.tar admins.sqlite timezones.sqlite valhalla.json | split -b 1900m -d -a 2 - paket/kacheln.tar.
+          ( cd paket && sha256sum kacheln.tar.* > SHA256SUMS )
+          echo "$BILD_DIGEST" > paket/BILD.txt
+          ls -la paket
+      - name: Release (nur das neueste bleibt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="kacheln-$(date -u +%Y-%m-%d)"
+          gh release create "$TAG" paket/* --title "Valhalla DE+AT+NL $(date -u +%Y-%m-%d)" \
+            --notes "Valhalla-Kacheln DE+AT+NL aus OpenStreetMap (© OpenStreetMap-Mitwirkende, ODbL). Bild: $BILD_DIGEST"
+          for alt in $(gh release list --limit 20 --json tagName --jq '.[].tagName' | grep '^kacheln-' | grep -v "^$TAG$"); do
+            gh release delete "$alt" --yes --cleanup-tag
+          done
+
+  photon:
+    # Ortssuche DE+AT+NL in EINER Photon-Datenbank: Länder-Dumps zusammenhängen (offiziell beschrieben,
+    # nominatim.org/2025/08/13/photon-exports-renewed.html; mit 1.3.0 hier getestet). Misst RSS nach einer Suche.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Platz schaffen
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; df -h /
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - name: Dumps laden und importieren
+        run: |
+          sudo apt-get install -y -qq zstd >/dev/null
+          curl -fsSL -o photon.jar https://github.com/komoot/photon/releases/download/1.3.0/photon-1.3.0.jar
+          for land in germany austria netherlands; do
+            curl -fsSL --retry 3 -o $land.jsonl.zst https://download1.graphhopper.com/public/europe/$land/photon-dump-$land-1.0-latest.jsonl.zst
+          done
+          zstd -dc germany.jsonl.zst austria.jsonl.zst netherlands.jsonl.zst \
+            | java -Xmx6g -jar photon.jar import -import-file - -languages de,en,nl -data-dir db
+          du -sh db
+      - name: Probe (Start, Suche, Speicher bei -Xmx1g)
+        run: |
+          java -Xmx1g -jar photon.jar serve -data-dir db > photon.log 2>&1 & PID=$!
+          for i in $(seq 1 120); do curl -fs 'localhost:2322/api?q=Wien' >/dev/null && break; sleep 2; done
+          for q in Marienplatz%20M%C3%BCnchen Getreidegasse%20Salzburg Damrak%20Amsterdam; do
+            curl -fs "localhost:2322/api?q=$q&limit=1&lang=de" | head -c 200; echo
+          done
+          echo "RSS MiB: $(( $(ps -o rss= -p $PID) / 1024 ))" | tee rss.txt
+          kill $PID
+      - name: Paket und Release
+        env: { GH_TOKEN: '${{ github.token }}', GH_REPO: '${{ github.repository }}' }
+        run: |
+          mkdir -p paket
+          tar -C db -cf - . | split -b 1900m -d -a 2 - paket/photon.tar.
+          cp rss.txt paket/
+          ( cd paket && sha256sum photon.tar.* > SHA256SUMS )
+          TAG="photon-$(date -u +%Y-%m-%d)"
+          gh release create "$TAG" paket/* --title "Photon DE+AT+NL $(date -u +%Y-%m-%d)" \
+            --notes "Photon 1.3.0, Daten © OpenStreetMap-Mitwirkende (ODbL), Dumps GraphHopper. $(cat rss.txt)"
+          for alt in $(gh release list --limit 20 --json tagName --jq '.[].tagName' | grep '^photon-' | grep -v "^$TAG$"); do
+            gh release delete "$alt" --yes --cleanup-tag
+          done
