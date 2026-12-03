@@ -28,11 +28,19 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           docker system prune -af >/dev/null || true
           df -h /
-      - name: OSM-Auszüge laden (Geofabrik, ODbL)
+      - name: OSM-Auszüge laden (Geofabrik, Ausweich openstreetmap.fr; beide ODbL)
+        # Lauf 1 (03.12.2026) scheiterte: „Failed to connect to download.geofabrik.de port 443“ (curl 7, ohne
+        # --retry-all-errors kein zweiter Versuch). Jetzt 5 Versuche je Quelle, dann der Spiegel.
         run: |
           mkdir -p v
+          holen() {
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 30 --connect-timeout 30 -o "$2" "$1"
+          }
           for land in germany austria netherlands; do
-            curl -fsSL --retry 3 -o v/$land-latest.osm.pbf https://download.geofabrik.de/europe/$land-latest.osm.pbf
+            ziel=v/$land-latest.osm.pbf
+            holen https://download.geofabrik.de/europe/$land-latest.osm.pbf "$ziel" \
+              || { echo "::warning::Geofabrik $land gescheitert, nehme openstreetmap.fr"; rm -f "$ziel"; \
+                   holen https://download.openstreetmap.fr/extracts/europe/$land-latest.osm.pbf "$ziel"; }
           done
           ls -la v
       - name: Kacheln bauen
